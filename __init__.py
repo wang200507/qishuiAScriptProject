@@ -123,7 +123,7 @@ def _mute_state_path():
 def _volume_key(down=True):
     """取音量键常量，兼容不同 AScript 版本的命名差异"""
     names = (("KEY_volumedown", "KEY_VOLUME_DOWN", "KEY_VOLUMEDOWN") if down
-             else ("KEY_VOLUMEUP", "KEY_VOLUME_UP", "KEY_VOLUME_UP"))
+             else ("KEY_VOLUMEUP", "KEY_VOLUME_UP"))
     for n in names:
         if hasattr(action, n):
             return getattr(action, n)
@@ -181,14 +181,26 @@ def mute_ad_audio():
     if not _write_mute_state(RESTORE_PRESS_COUNT if RESTORE_ON_EXIT else 0):
         log("⚠️ 状态文件不可写，跳过静音以避免无法恢复音量")
         return
+    pressed = 0
     try:
         for _ in range(MUTE_PRESS_COUNT):
             action.key_press(key)
+            pressed += 1
             time.sleep(KEY_PRESS_INTERVAL)
         time.sleep(1.5)  # 等系统音量 HUD 消失，避免遮挡后续 OCR
         log(f"🔇 广告声音已关闭（音量- ×{MUTE_PRESS_COUNT}）")
     except Exception as e:
-        log(f"⚠️ 静音按键异常: {e}（不影响领奖流程）")
+        # 部分按键失败：按实际成功次数回补，并清除状态，避免退出时反而把音量调高
+        log(f"⚠️ 静音按键异常: {e}（不影响领奖流程），回补 {pressed} 档")
+        up = _volume_key(down=False)
+        if up and pressed:
+            for _ in range(pressed):
+                try:
+                    action.key_press(up)
+                    time.sleep(KEY_PRESS_INTERVAL)
+                except Exception:
+                    break
+        _clear_mute_state()
 
 
 def restore_ad_audio():
@@ -197,6 +209,7 @@ def restore_ad_audio():
         return
     count = _read_mute_state()
     if count <= 0:
+        _clear_mute_state()  # 状态值为 0 时清理残留文件，避免污染下次运行
         return
     key = _volume_key(down=False)
     if key is None:
