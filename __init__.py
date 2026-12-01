@@ -16,14 +16,13 @@
   - 应用管理          ：ascript.ios.system
 """
 
+import os
 import time
 import traceback
 
-# ============== 基础模块导入 ==============
-from ascript.ios import action  # type: ignore
+from ascript.ios import action, system, node  # type: ignore
 from ascript.ios.system import R, app_start, screen_size, notify  # type: ignore
 from ascript.ios.screen import Ocr, FindImages  # type: ignore
-from ascript.ios import node # type: ignore
 from ascript.ios.node import Selector # type: ignore
 
 
@@ -47,6 +46,17 @@ REGION_TOP_RIGHT = None     # 运行时根据屏幕尺寸动态计算
 REGION_FULL = None
 # 直播间关闭按钮模板图是否存在（启动时检查一次）
 HAS_LIVE_ROOM_TEMPLATE = False
+
+# ============== 广告静音配置 ==============
+# 说明：iOS 物理静音键只管铃声/提醒，不管媒体音量；广告声音属于媒体音量，
+#       因此用 AScript 的音量键模拟（Agent 模式下 key_press 支持音量±）。
+MUTE_AD_AUDIO = True            # 看广告期间是否静音
+MUTE_PRESS_COUNT = 16           # 连按「音量-」次数（iOS 媒体音量共 16 档，按满确保为 0）
+RESTORE_PRESS_COUNT = 8         # 退出时连按「音量+」档数（约 50%，按你平时听歌习惯改 0~16）
+RESTORE_ON_EXIT = True          # 脚本退出时是否恢复音量
+KEY_PRESS_INTERVAL = 0.08       # 每次按键间隔（秒）
+MUTE_STATE_FILE = None          # 运行时初始化（跨工程共享的静音状态文件）
+_MUTE_APPLIED = False           # 本进程是否已执行过静音
 
 
 # ============== 工具函数 ==============
@@ -96,6 +106,112 @@ def init_regions():
     log(f"直播间关闭按钮模板图: {'✅ 存在 ' + template_path if HAS_LIVE_ROOM_TEMPLATE else '❌ 不存在（将使用 OCR 兜底方案）'}")
 
 
+# ============== 广告静音（音量键模拟） ==============
+
+def _mute_state_path():
+    """跨工程共享的静音状态文件（放在 Projects 根目录，两个工程都能读到）"""
+    try:
+        p = R.img("_")
+        # .../Documents/Projects/modules/<工程名>/res/img/_  → 上溯 4 级到 Projects
+        for _ in range(4):
+            p = os.path.dirname(p)
+        return os.path.join(p, ".qishui_mute_state")
+    except Exception:
+        return None
+
+
+def _volume_key(down=True):
+    """取音量键常量，兼容不同 AScript 版本的命名差异"""
+    names = (("KEY_volumedown", "KEY_VOLUME_DOWN", "KEY_VOLUMEDOWN") if down
+             else ("KEY_VOLUMEUP", "KEY_VOLUME_UP", "KEY_VOLUME_UP"))
+    for n in names:
+        if hasattr(action, n):
+            return getattr(action, n)
+    return None
+
+
+def _read_mute_state():
+    """读取待恢复的音量档数；无状态返回 0"""
+    global MUTE_STATE_FILE
+    try:
+        if not MUTE_STATE_FILE:
+            MUTE_STATE_FILE = _mute_state_path()
+        if MUTE_STATE_FILE and os.path.exists(MUTE_STATE_FILE):
+            with open(MUTE_STATE_FILE, "r", encoding="utf-8") as f:
+                return int((f.read() or "0").strip() or 0)
+    except Exception:
+        pass
+    return 0
+
+
+def _write_mute_state(count):
+    """先落盘再按键，保证脚本被强杀后仍可精确恢复"""
+    global MUTE_STATE_FILE
+    try:
+        if not MUTE_STATE_FILE:
+            MUTE_STATE_FILE = _mute_state_path()
+        if MUTE_STATE_FILE:
+            with open(MUTE_STATE_FILE, "w", encoding="utf-8") as f:
+                f.write(str(count))
+            return True
+    except Exception as e:
+        log(f"⚠️ 写入静音状态失败: {e}")
+    return False
+
+
+def _clear_mute_state():
+    try:
+        if MUTE_STATE_FILE and os.path.exists(MUTE_STATE_FILE):
+            os.remove(MUTE_STATE_FILE)
+    except Exception:
+        pass
+
+
+def mute_ad_audio():
+    """广告播放中把媒体音量降到 0（连按音量-）；全进程只执行一次"""
+    global _MUTE_APPLIED
+    if not MUTE_AD_AUDIO or _MUTE_APPLIED:
+        return
+    _MUTE_APPLIED = True
+    key = _volume_key(down=True)
+    if key is None:
+        log("⚠️ 当前 AScript 版本无音量- 按键，跳过静音（不影响领奖）")
+        return
+    # 状态文件记录「退出时应恢复的档数」，供正常退出与「一键停止」共用
+    if not _write_mute_state(RESTORE_PRESS_COUNT if RESTORE_ON_EXIT else 0):
+        log("⚠️ 状态文件不可写，跳过静音以避免无法恢复音量")
+        return
+    try:
+        for _ in range(MUTE_PRESS_COUNT):
+            action.key_press(key)
+            time.sleep(KEY_PRESS_INTERVAL)
+        time.sleep(1.5)  # 等系统音量 HUD 消失，避免遮挡后续 OCR
+        log(f"🔇 广告声音已关闭（音量- ×{MUTE_PRESS_COUNT}）")
+    except Exception as e:
+        log(f"⚠️ 静音按键异常: {e}（不影响领奖流程）")
+
+
+def restore_ad_audio():
+    """按状态文件记录的档数恢复媒体音量，成功后清除状态（幂等）"""
+    if not RESTORE_ON_EXIT:
+        return
+    count = _read_mute_state()
+    if count <= 0:
+        return
+    key = _volume_key(down=False)
+    if key is None:
+        log("⚠️ 当前 AScript 版本无音量+ 按键，无法自动恢复音量")
+        return
+    try:
+        for _ in range(count):
+            action.key_press(key)
+            time.sleep(KEY_PRESS_INTERVAL)
+        _clear_mute_state()
+        log(f"🔊 媒体音量已恢复（音量+ ×{count}）")
+    except Exception as e:
+        log(f"⚠️ 恢复音量异常: {e}（状态保留，可再次执行恢复）")
+
+
 # ============== 阶段一：启动 App ==============
 
 def launch_app() -> bool:
@@ -103,16 +219,31 @@ def launch_app() -> bool:
     log("=" * 50)
     log("阶段一：启动汽水音乐 App")
     try:
+        ok = None
+        # 优先 Bundle ID，失败则按名称启动（AScript 内置启动库兜底）
         if APP_BUNDLE_ID:
             ok = app_start(bundle_id=APP_BUNDLE_ID)
-        else:
+        if not ok:
+            log("Bundle ID 启动失败，改用 App 名称启动...")
             ok = app_start(name=APP_NAME)
         if ok:
             log("App 启动指令已发送，立即开始监控开屏跳过...")
             return True
-        else:
-            log("App 启动失败，尝试找图点击桌面图标...")
-            return try_click_app_icon()
+        # 启动失败 → 先检查汽水音乐是否已在前台运行
+        log("App 启动指令未生效，检查汽水音乐是否已在前台...")
+        try:
+            cur = system.app_current()
+            cur_bid = str(getattr(cur, "bundle_id", "") or "")
+            cur_name = str(getattr(cur, "name", "") or "")
+            if ("luna" in cur_bid.lower() or "soda" in cur_bid.lower()
+                    or "汽水" in cur_name or "汽水" in cur_bid):
+                log(f"✅ 汽水音乐已在前台（{cur_name} {cur_bid}），跳过启动直接继续")
+                return True
+            log(f"当前前台应用: {cur_name} {cur_bid}")
+        except Exception as e:
+            log(f"app_current 检查异常: {e}")
+        log("App 启动失败，尝试找图点击桌面图标...")
+        return try_click_app_icon()
     except Exception as e:
         log(f"启动 App 异常: {e}")
         return try_click_app_icon()
@@ -613,6 +744,8 @@ def wait_ad_countdown(timeout=30) -> bool:
             follow_hit = paddle_find_first(r"关注", rect_follow, "关注按钮(左上角)")
 
         if more_live_hit or follow_hit:
+            # 直播间广告正在播放，同样在此刻执行静音（幂等，只执行一次）
+            mute_ad_audio()
             if more_live_hit:
                 log(f"  命中'更多直播' → 确认在直播间内，尝试点击关闭按钮...")
             else:
@@ -674,9 +807,11 @@ def wait_ad_countdown(timeout=30) -> bool:
             else:
                 log(f"  未找到关闭按钮，本轮跳过")
 
-        # ========== 3) 最低优先：倒计时文案 → 仅打印日志 ==========
+        # ========== 3) 最低优先：倒计时文案 → 静音 + 仅打印日志 ==========
         cd_hit = paddle_find_first(r"秒后可领奖励", rect_countdown, "倒计时")
         if cd_hit:
+            # 广告视频正在播放，此时音量键作用于「媒体音量」，静音一次即可
+            mute_ad_audio()
             text = cd_hit.get("text", "")
             sec = None
             for ch in text:
@@ -840,6 +975,11 @@ def main():
         log(f"❌ 脚本主流程异常: {e}")
         traceback.print_exc()
     finally:
+        # 正常退出时恢复媒体音量；被强杀时由「一键停止」调用独立的恢复工程兜底
+        try:
+            restore_ad_audio()
+        except Exception as e:
+            log(f"⚠️ 退出恢复音量异常: {e}")
         log("脚本退出")
 
 
