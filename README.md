@@ -10,6 +10,7 @@
 - 广告结束后自动领取奖励（两步：点「领取成功」→ 点「领取奖励」）
 - 无限循环领取模式，直到当日额度用完
 - 全程 OCR + 图像识别，无需依赖控件树
+- 看广告期间自动静音（模拟音量键），脚本退出或一键停止时自动恢复媒体音量
 
 ## 技术栈
 
@@ -139,8 +140,22 @@ run_project(...)
 2. **不要写 `if __name__ == "__main__"`**：AScript 工程入口不等于 `__main__`，主体代码直接写在顶层即可，[入口约定参考](file:///Users/weihua/Documents/qishuiMusic/qishuiMusic2/qishuiAScriptProject/.trae/rules/ascript.md#L3.4)。
 3. **资源文件**：`res/img/` 下的图标和模板图需要根据实际设备 UI 重新裁剪，分辨率不匹配会降低识别率。
 4. **当日额度**：汽水音乐每日有广告领取上限，连续 10 轮没领到会自动退出，不要反复空跑。
+5. **静音原理**：iOS 物理静音开关只控制铃声/提醒，不控制媒体音量；本脚本在检测到广告正在播放时
+   用 `action.key_press` 连按「音量-」把媒体音量降到 0，避免误改铃声音量。
+6. **音量恢复**：状态写入共享文件，脚本正常退出时自动恢复；若被强制停止（`finally` 不执行），
+   由配套工程 `restore_volume/` 兜底恢复，该操作幂等，可重复执行。
 
 ## 相关文档
 
 - [AScript 编码规则](file:///Users/weihua/Documents/qishuiMusic/qishuiMusic2/qishuiAScriptProject/.trae/rules/ascript.md)
 - 主脚本：[__init__.py](file:///Users/weihua/Documents/qishuiMusic/qishuiMusic2/qishuiAScriptProject/__init__.py)
+
+## 配套：一键启动 / 停止（Windows）
+
+桌面目录下提供 `一键启动.bat`、`一键停止.bat`、`config.bat`：
+
+- 一键启动：检查设备服务 → 运行主工程 → 打开实时日志页；设备离线时自动打开激活工具
+- 一键停止：停止主工程 → 运行 `restore_volume` 工程恢复媒体音量
+- `config.bat` 集中存放设备 IP、端口与工程名，IP 变化时只改这一处
+
+> 脚本运行期间请勿手动调节音量；恢复档数由 `RESTORE_PRESS_COUNT` 控制，非原音量精确还原。
