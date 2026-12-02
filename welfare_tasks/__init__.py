@@ -48,13 +48,15 @@ AD_WAIT_TIMEOUT = 40        # 广告倒计时等待上限
 MAX_IDLE_ROUNDS = 3         # 连续N轮没领到就判定该类任务当日额度用完
 
 # 静音配置（与 qishuiAScriptProject 保持一致）
-MUTE_AD_AUDIO = True
+MUTE_AD_AUDIO = True        # 启动即静音
 MUTE_PRESS_COUNT = 16
 RESTORE_PRESS_COUNT = 8
 RESTORE_ON_EXIT = True
 KEY_PRESS_INTERVAL = 0.08
+MUTE_REPEAT_INTERVAL = 90   # 播放中补按的最小间隔（秒）
 MUTE_STATE_FILE = None
 _MUTE_APPLIED = False
+_LAST_MUTE_TS = 0.0
 
 WELFARE_ENTERED = False     # 是否已成功进入福利中心
 
@@ -174,26 +176,36 @@ def _clear_mute_state():
         pass
 
 
-def mute_ad_audio():
-    global _MUTE_APPLIED
-    if not MUTE_AD_AUDIO or _MUTE_APPLIED:
+def mute_ad_audio(force=False):
+    """把媒体音量降到 0（连按音量-）。
+
+    启动后立即调用一次（force=False）先把声音关掉；检测到广告/直播正在播放时
+    用 force=True 补按（iOS 音量键只在有媒体播放时才作用于媒体音量），带节流。
+    """
+    global _MUTE_APPLIED, _LAST_MUTE_TS
+    if not MUTE_AD_AUDIO:
         return
-    _MUTE_APPLIED = True
+    first = not _MUTE_APPLIED
+    if not first and (not force or (time.time() - _LAST_MUTE_TS) < MUTE_REPEAT_INTERVAL):
+        return
     key = _volume_key(down=True)
     if key is None:
         log("⚠️ 无音量- 按键，跳过静音")
         return
-    if not _write_mute_state(RESTORE_PRESS_COUNT if RESTORE_ON_EXIT else 0):
-        log("⚠️ 状态文件不可写，跳过静音")
-        return
+    if first:
+        if not _write_mute_state(RESTORE_PRESS_COUNT if RESTORE_ON_EXIT else 0):
+            log("⚠️ 状态文件不可写，跳过静音")
+            return
+        _MUTE_APPLIED = True
     pressed = 0
     try:
         for _ in range(MUTE_PRESS_COUNT):
             action.key_press(key)
             pressed += 1
             time.sleep(KEY_PRESS_INTERVAL)
-        time.sleep(1.5)
-        log(f"🔇 广告声音已关闭（音量- ×{MUTE_PRESS_COUNT}）")
+        _LAST_MUTE_TS = time.time()
+        time.sleep(1.2)
+        log(f"🔇 声音已关闭（音量- ×{MUTE_PRESS_COUNT}{'，播放中补按' if not first else '，启动即静音'}）")
     except Exception as e:
         log(f"⚠️ 静音按键异常: {e}，回补 {pressed} 档")
         up = _volume_key(down=False)
@@ -204,7 +216,8 @@ def mute_ad_audio():
                     time.sleep(KEY_PRESS_INTERVAL)
                 except Exception:
                     break
-        _clear_mute_state()
+        if first:
+            _clear_mute_state()
 
 
 def restore_ad_audio():
@@ -454,7 +467,7 @@ def task_shop():
             # 浏览满 30 秒金币自动到账，**不需要点任何领取按钮**。
             # 注意：落地页可能出现「领取成功 ×」或「领取奖励」，那是第三方下载诱导，
             # 点了会跳 App Store（真机验证过），所以逛街任务严禁点击这类按钮。
-            mute_ad_audio()
+            mute_ad_audio(force=True)
             log(f"  浏览低价商品，等待 {SHOP_BROWSE_SEC} 秒（金币自动到账，不点任何领取按钮）...")
             time.sleep(SHOP_BROWSE_SEC)
             # 关闭可能的落地页（直播间 / 广告页 / App Store 详情页），返回福利中心
@@ -530,7 +543,7 @@ def task_watch_ad():
                 continue
             tap_hit(hit, "看广告赚金币卡片", 3)
             # 等广告倒计时（找'秒后可领奖励'或'领取成功'）
-            mute_ad_audio()
+            mute_ad_audio(force=True)
             log(f"  等待广告倒计时（最多 {AD_WAIT_TIMEOUT}s）...")
             deadline = time.time() + AD_WAIT_TIMEOUT
             ad_ready = False
@@ -661,6 +674,8 @@ def main():
         if not launch_app():
             log("❌ 无法启动/打开汽水音乐，脚本终止")
             return
+        # 第一步：先把声音关掉（不等广告出现）
+        mute_ad_audio()
         close_popups()
         if not enter_welfare():
             log("⚠️ 未能确认进入福利中心，任务将尽力而为")
