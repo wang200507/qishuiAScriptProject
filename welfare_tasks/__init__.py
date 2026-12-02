@@ -58,6 +58,9 @@ MUTE_STATE_FILE = None
 _MUTE_APPLIED = False
 _LAST_MUTE_TS = 0.0
 
+MAX_CLOSE_TRIES = 2         # 同一类落地页最多点几次关闭（第三方页会拦截模拟点击）
+_CLOSE_TRIES = {}           # 落地页关闭尝试计数
+
 WELFARE_ENTERED = False     # 是否已成功进入福利中心
 
 w, h = 0, 0
@@ -321,6 +324,7 @@ def enter_welfare():
     for _ in range(3):
         if is_in_welfare():
             WELFARE_ENTERED = True
+            _CLOSE_TRIES.clear()
             log("✅ 已进入福利中心")
             return True
         time.sleep(1)
@@ -350,6 +354,9 @@ def close_live_room():
     这些页都不属于汽水音乐内部导航，需点页面自带的 × 关闭。
     - App Store 详情页：× 在左上角 (0.08, 0.09)
     - 直播间/广告页：× 在右上角 (0.94, 0.048)
+
+    第三方页面（广告 WebView / 应用商店）常拦截 WDA 模拟点击，点了没反应。
+    因此对同一类落地页最多尝试 MAX_CLOSE_TRIES 次，避免反复空点、误触广告。
     """
     # App Store 详情页特征：左上角 × + "App 内购买"/"获取"
     is_appstore = False
@@ -358,42 +365,54 @@ def close_live_room():
         is_appstore = bool(rs)
     except Exception:
         pass
+    # 直播间/广告页：右上角 ×
+    is_overlay = False
+    if not is_appstore:
+        try:
+            rs = Ocr.paddleocr(rect=[0, 0, w, int(h*0.25)], pattern=r"直播|说点什么|广告|领取成功")
+            is_overlay = bool(rs)
+        except Exception:
+            pass
+    if not is_appstore and not is_overlay:
+        return False
+
+    sig = "appstore" if is_appstore else "overlay"
+    tries = _CLOSE_TRIES.get(sig, 0) + 1
+    _CLOSE_TRIES[sig] = tries
+    if tries > MAX_CLOSE_TRIES:
+        log(f"  ⚠️ 落地页（{sig}）已尝试关闭 {tries-1} 次仍无效，"
+            f"第三方页面可能拦截模拟点击，停止重试")
+        return False
+
     if is_appstore:
         safe_click(*rel(0.08, 0.095), "关闭AppStore页×")
         time.sleep(1.5)
         log("  已关闭 App Store 详情页")
         return True
-    # 直播间/广告页：右上角 ×
-    is_overlay = False
-    try:
-        rs = Ocr.paddleocr(rect=[0, 0, w, int(h*0.25)], pattern=r"直播|说点什么|广告|领取成功")
-        is_overlay = bool(rs)
-    except Exception:
-        pass
-    if is_overlay:
-        safe_click(*rel(0.94, 0.048), "关闭广告页×")
-        time.sleep(1.5)
-        # 可能的退出确认
-        for kw in ["确认退出", "退出", "确定"]:
-            h1 = find(kw, [int(w*0.3), int(h*0.4), int(w*0.7), int(h*0.7)])
-            if h1:
-                tap_hit(h1, f"退出确认-{kw}", 1.2)
-                break
-        log("  已关闭落地页")
-        return True
-    return False
+    safe_click(*rel(0.94, 0.048), "关闭广告页×")
+    time.sleep(1.5)
+    # 可能的退出确认
+    for kw in ["确认退出", "退出", "确定"]:
+        h1 = find(kw, [int(w*0.3), int(h*0.4), int(w*0.7), int(h*0.7)])
+        if h1:
+            tap_hit(h1, f"退出确认-{kw}", 1.2)
+            break
+    log(f"  已点击关闭落地页（第 {tries} 次）")
+    return True
 
 
 def return_to_welfare():
     """确保在福利中心：处理直播间/全屏页 → 底部Tab → 返回键"""
     if is_in_welfare():
         log("  已在福利中心")
+        _CLOSE_TRIES.clear()
         return True
-    for attempt in range(5):
+    for attempt in range(4):
         # 1) 直播间/全屏页：右上角 ×
         if close_live_room():
             time.sleep(1)
             if is_in_welfare():
+                _CLOSE_TRIES.clear()
                 return True
             continue
         # 2) 底部福利 Tab
@@ -404,11 +423,13 @@ def return_to_welfare():
             safe_click(*rel(0.70, 0.93), "底部福利Tab(经验坐标)")
             time.sleep(2)
         if is_in_welfare():
+            _CLOSE_TRIES.clear()
             return True
         # 3) 左上角返回
         safe_click(*rel(0.05, 0.04), "返回键")
         time.sleep(1.5)
         if is_in_welfare():
+            _CLOSE_TRIES.clear()
             return True
     return False
 
