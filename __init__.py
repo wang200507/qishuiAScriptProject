@@ -50,15 +50,23 @@ HAS_LIVE_ROOM_TEMPLATE = False
 # ============== 广告静音配置 ==============
 # 说明：iOS 物理静音键只管铃声/提醒，不管媒体音量；广告声音属于媒体音量，
 #       因此用 AScript 的音量键模拟（Agent 模式下 key_press 支持音量±）。
-MUTE_AD_AUDIO = True            # 是否静音（启动即静音，无需等广告）
-MUTE_PRESS_COUNT = 16           # 连按「音量-」次数（iOS 媒体音量共 16 档，按满确保为 0）
-RESTORE_PRESS_COUNT = 8         # 退出时连按「音量+」档数（约 50%，按你平时听歌习惯改 0~16）
+MUTE_AD_AUDIO = True            # 是否静音
+MUTE_BY_SPEAKER = True          # 优先点广告页「广告」标签旁的喇叭按钮（只静音这条广告）
+MUTE_VOLUME_FALLBACK = False    # 找不到喇叭时才用音量键兜底（会改系统媒体音量，需退出恢复）
+AD_MUTE_TPL = "ad_mute_icon.png"  # 静音态喇叭图标模板（带斜线）
+AD_MUTE_TPL_PATH = None
+HAS_AD_MUTE_TPL = False
+_TPL_CHECKED = False
+MUTE_PRESS_COUNT = 16           # 音量键兜底时连按「音量-」次数（iOS 媒体音量共 16 档）
+RESTORE_PRESS_COUNT = 8         # 音量键兜底后退出时恢复档数（约 50%）
 RESTORE_ON_EXIT = True          # 脚本退出时是否恢复音量
 KEY_PRESS_INTERVAL = 0.08       # 每次按键间隔（秒）
-MUTE_REPEAT_INTERVAL = 90       # 媒体播放后补按音量的最小间隔（秒）
+MUTE_REPEAT_INTERVAL = 20       # 复查间隔（秒）；每条广告开始时都会重新检测
 MUTE_STATE_FILE = None          # 运行时初始化（跨工程共享的静音状态文件）
-_MUTE_APPLIED = False           # 本进程是否已执行过静音
-_LAST_MUTE_TS = 0.0             # 上次静音的时间戳
+_MUTE_APPLIED = False           # 本进程是否已确认静音
+_LAST_MUTE_TS = 0.0             # 上次静音尝试的时间戳
+
+w, h = 1170, 2532               # 运行时由 init_regions() 覆盖为真实屏幕尺寸
 
 
 # ============== 工具函数 ==============
@@ -95,7 +103,7 @@ def click_center():
 
 def init_regions():
     """根据屏幕尺寸初始化搜索区域，并检查资源文件"""
-    global REGION_TOP_RIGHT, REGION_FULL, HAS_LIVE_ROOM_TEMPLATE
+    global REGION_TOP_RIGHT, REGION_FULL, HAS_LIVE_ROOM_TEMPLATE, w, h
     w, h = screen_size() or (1080, 1920)
     log(f"屏幕尺寸: {w} x {h}")
     # 右上角区域：x 从 60%~100%，y 从 0%~20%
@@ -169,30 +177,105 @@ def _clear_mute_state():
         pass
 
 
-def mute_ad_audio(force=False):
-    """把媒体音量降到 0（连按音量-）。
+def _mute_tpl_ready():
+    """懒加载「静音态喇叭图标」模板，返回是否可用"""
+    global AD_MUTE_TPL_PATH, HAS_AD_MUTE_TPL, _TPL_CHECKED
+    if not _TPL_CHECKED:
+        _TPL_CHECKED = True
+        try:
+            AD_MUTE_TPL_PATH = R.img(AD_MUTE_TPL)
+            HAS_AD_MUTE_TPL = os.path.exists(AD_MUTE_TPL_PATH)
+        except Exception:
+            HAS_AD_MUTE_TPL = False
+        log(f"广告静音图标模板: {'✅ 已加载' if HAS_AD_MUTE_TPL else '❌ 缺失（只能按「广告」标签盲点喇叭位置）'}")
+    return HAS_AD_MUTE_TPL
 
-    - 脚本启动后立即调用一次（force=False）：先把声音关掉，避免一开场就吵。
-    - 检测到广告/直播正在播放时用 force=True 补按一次：iOS 的音量键只在有媒体
-      播放时才作用于「媒体音量」，启动瞬间若没有声音在播，音量键会落到铃声上，
-      此时媒体音量仍是满的，需要等真正开始播放后补按。补按有节流（MUTE_REPEAT_INTERVAL）。
+
+def is_ad_muted():
+    """广告页喇叭图标是否已是静音态（图标带斜线）→ 说明这条广告当前无声"""
+    if not _mute_tpl_ready():
+        return False
+    try:
+        res = FindImages.find(AD_MUTE_TPL_PATH, rect=[0, 0, w, int(h * 0.18)])
+        return bool(res)
+    except Exception:
+        return False
+
+
+def mute_ad_by_speaker():
+    """点广告页「广告」标签旁的喇叭按钮静音。
+
+    只静音当前这条广告，**不改系统媒体音量/铃声**，因此退出时也无需恢复。
+    返回 True 表示已确认处于静音态。
+    """
+    # 1) 已是静音态（图标带斜线）→ 不用点，避免把声音点回来
+    if is_ad_muted():
+        log("🔇 广告已是静音态（喇叭图标带斜线），无需点击")
+        return True
+    # 2) 定位「广告」标签（广告页的明确标志），喇叭在它右侧
+    tx = ty = None
+    try:
+        rs = Ocr.paddleocr(rect=[0, 0, int(w * 0.60), int(h * 0.14)], pattern="广告")
+        if rs:
+            it = rs[0]
+            tx = int(it.get("center_x", 0)) + int(w * 0.052)
+            ty = int(it.get("center_y", 0))
+    except Exception:
+        pass
+    if tx is None:
+        # 没有「广告」标签说明不是广告页，不盲点，避免误触播放页元素
+        log("⚠️ 未识别到「广告」标签，判定当前不是广告页，跳过喇叭静音")
+        return False
+    log(f"定位到「广告」标签，点击其右侧喇叭按钮 ({tx},{ty})")
+    action.click(tx, ty)
+    time.sleep(1.2)
+    # 3) 复查图标状态：变成静音态才算成功
+    if is_ad_muted():
+        log("🔇 广告声音已关闭（点击喇叭按钮，未改动系统音量）")
+        return True
+    log("⚠️ 点击后未检测到静音态图标，可能位置偏差或该广告无此按钮")
+    return False
+
+
+def mute_ad_audio(force=False):
+    """静音当前广告：优先点广告自带的喇叭按钮；音量键仅作可选兜底。
+
+    - 喇叭按钮只静音这条广告，不改系统音量，退出无需恢复。
+    - 音量键兜底会改系统媒体音量，需退出恢复（MUTE_VOLUME_FALLBACK=True 时才启用）。
+    - 失败后按 MUTE_REPEAT_INTERVAL 节流重试，避免每轮循环都跑 OCR。
     """
     global _MUTE_APPLIED, _LAST_MUTE_TS
     if not MUTE_AD_AUDIO:
         return
-    first = not _MUTE_APPLIED
-    if not first and (not force or (time.time() - _LAST_MUTE_TS) < MUTE_REPEAT_INTERVAL):
+    now = time.time()
+    if _MUTE_APPLIED:
+        if not force or (now - _LAST_MUTE_TS) < MUTE_REPEAT_INTERVAL:
+            return
+    elif _LAST_MUTE_TS and (now - _LAST_MUTE_TS) < MUTE_REPEAT_INTERVAL:
+        return
+    _LAST_MUTE_TS = now
+
+    # ===== 1) 首选：广告页喇叭按钮（只静音这条广告）=====
+    if MUTE_BY_SPEAKER and mute_ad_by_speaker():
+        _MUTE_APPLIED = True
+        _LAST_MUTE_TS = time.time()
+        # 喇叭方案不改系统音量；若状态文件存在（此前用过音量键兜底），保留以便退出恢复
+        return
+
+    # ===== 2) 兜底：音量键（会改系统媒体音量，需退出恢复）=====
+    if not MUTE_VOLUME_FALLBACK:
+        log("未找到喇叭按钮；音量键兜底已关闭（MUTE_VOLUME_FALLBACK=False），本轮不静音")
         return
     key = _volume_key(down=True)
     if key is None:
         log("⚠️ 当前 AScript 版本无音量- 按键，跳过静音（不影响领奖）")
         return
-    if first:
-        # 状态文件记录「退出时应恢复的档数」，供正常退出与「一键停止」共用
+    # 状态文件记录「退出时应恢复的档数」，供正常退出与「一键停止」共用
+    if _read_mute_state() <= 0:
         if not _write_mute_state(RESTORE_PRESS_COUNT if RESTORE_ON_EXIT else 0):
             log("⚠️ 状态文件不可写，跳过静音以避免无法恢复音量")
             return
-        _MUTE_APPLIED = True
+    _MUTE_APPLIED = True
     pressed = 0
     try:
         for _ in range(MUTE_PRESS_COUNT):
@@ -201,7 +284,7 @@ def mute_ad_audio(force=False):
             time.sleep(KEY_PRESS_INTERVAL)
         _LAST_MUTE_TS = time.time()
         time.sleep(1.2)  # 等系统音量 HUD 消失，避免遮挡后续 OCR
-        log(f"🔇 声音已关闭（音量- ×{MUTE_PRESS_COUNT}{'，播放中补按' if not first else '，启动即静音'}）")
+        log(f"🔇 声音已关闭（音量键兜底 ×{MUTE_PRESS_COUNT}）")
     except Exception as e:
         # 部分按键失败：按实际成功次数回补，并清除状态，避免退出时反而把音量调高
         log(f"⚠️ 静音按键异常: {e}（不影响领奖流程），回补 {pressed} 档")
@@ -213,8 +296,19 @@ def mute_ad_audio(force=False):
                     time.sleep(KEY_PRESS_INTERVAL)
                 except Exception:
                     break
-        if first:
-            _clear_mute_state()
+        _clear_mute_state()
+        _MUTE_APPLIED = False
+
+
+def reset_ad_mute_flag():
+    """新一条广告开始时调用：重置静音标记，让下一条广告重新检测喇叭状态。
+
+    每条广告是独立实例，声音开关可能又回到「有声」，所以必须按广告重置，
+    不能整个进程只做一次。
+    """
+    global _MUTE_APPLIED, _LAST_MUTE_TS
+    _MUTE_APPLIED = False
+    _LAST_MUTE_TS = 0.0
 
 
 def restore_ad_audio():
@@ -962,6 +1056,8 @@ def run_ad_loop() -> int:
             success_count += 1
             idle_count = 0
             log(f"  ✅ 第 {round_idx} 轮领取成功！累计成功次数 = {success_count}")
+            # 新一轮广告是独立实例，喇叭开关状态需重新检测（新广告默认可能又是有声）
+            reset_ad_mute_flag()
         else:
             idle_count += 1
             log(f"  ⚠️  第 {round_idx} 轮领取失败（连续 {idle_count}/{MAX_IDLE_ROUNDS} 轮领取失败）")
@@ -987,7 +1083,7 @@ def main():
         if not launch_app():
             log("❌ 无法启动汽水音乐 App，脚本终止")
             return
-        # 2.5 第一步就把声音关掉（避免开屏/广告突然出声）
+        # 2.5 第一步就把声音关掉：若当前已在广告页（如开屏广告），立刻点喇叭静音
         mute_ad_audio()
         # 3. 跳开屏广告
         skip_splash_ad(timeout=5)
