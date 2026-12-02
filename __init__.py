@@ -50,13 +50,15 @@ HAS_LIVE_ROOM_TEMPLATE = False
 # ============== 广告静音配置 ==============
 # 说明：iOS 物理静音键只管铃声/提醒，不管媒体音量；广告声音属于媒体音量，
 #       因此用 AScript 的音量键模拟（Agent 模式下 key_press 支持音量±）。
-MUTE_AD_AUDIO = True            # 看广告期间是否静音
+MUTE_AD_AUDIO = True            # 是否静音（启动即静音，无需等广告）
 MUTE_PRESS_COUNT = 16           # 连按「音量-」次数（iOS 媒体音量共 16 档，按满确保为 0）
 RESTORE_PRESS_COUNT = 8         # 退出时连按「音量+」档数（约 50%，按你平时听歌习惯改 0~16）
 RESTORE_ON_EXIT = True          # 脚本退出时是否恢复音量
 KEY_PRESS_INTERVAL = 0.08       # 每次按键间隔（秒）
+MUTE_REPEAT_INTERVAL = 90       # 媒体播放后补按音量的最小间隔（秒）
 MUTE_STATE_FILE = None          # 运行时初始化（跨工程共享的静音状态文件）
 _MUTE_APPLIED = False           # 本进程是否已执行过静音
+_LAST_MUTE_TS = 0.0             # 上次静音的时间戳
 
 
 # ============== 工具函数 ==============
@@ -167,28 +169,39 @@ def _clear_mute_state():
         pass
 
 
-def mute_ad_audio():
-    """广告播放中把媒体音量降到 0（连按音量-）；全进程只执行一次"""
-    global _MUTE_APPLIED
-    if not MUTE_AD_AUDIO or _MUTE_APPLIED:
+def mute_ad_audio(force=False):
+    """把媒体音量降到 0（连按音量-）。
+
+    - 脚本启动后立即调用一次（force=False）：先把声音关掉，避免一开场就吵。
+    - 检测到广告/直播正在播放时用 force=True 补按一次：iOS 的音量键只在有媒体
+      播放时才作用于「媒体音量」，启动瞬间若没有声音在播，音量键会落到铃声上，
+      此时媒体音量仍是满的，需要等真正开始播放后补按。补按有节流（MUTE_REPEAT_INTERVAL）。
+    """
+    global _MUTE_APPLIED, _LAST_MUTE_TS
+    if not MUTE_AD_AUDIO:
         return
-    _MUTE_APPLIED = True
+    first = not _MUTE_APPLIED
+    if not first and (not force or (time.time() - _LAST_MUTE_TS) < MUTE_REPEAT_INTERVAL):
+        return
     key = _volume_key(down=True)
     if key is None:
         log("⚠️ 当前 AScript 版本无音量- 按键，跳过静音（不影响领奖）")
         return
-    # 状态文件记录「退出时应恢复的档数」，供正常退出与「一键停止」共用
-    if not _write_mute_state(RESTORE_PRESS_COUNT if RESTORE_ON_EXIT else 0):
-        log("⚠️ 状态文件不可写，跳过静音以避免无法恢复音量")
-        return
+    if first:
+        # 状态文件记录「退出时应恢复的档数」，供正常退出与「一键停止」共用
+        if not _write_mute_state(RESTORE_PRESS_COUNT if RESTORE_ON_EXIT else 0):
+            log("⚠️ 状态文件不可写，跳过静音以避免无法恢复音量")
+            return
+        _MUTE_APPLIED = True
     pressed = 0
     try:
         for _ in range(MUTE_PRESS_COUNT):
             action.key_press(key)
             pressed += 1
             time.sleep(KEY_PRESS_INTERVAL)
-        time.sleep(1.5)  # 等系统音量 HUD 消失，避免遮挡后续 OCR
-        log(f"🔇 广告声音已关闭（音量- ×{MUTE_PRESS_COUNT}）")
+        _LAST_MUTE_TS = time.time()
+        time.sleep(1.2)  # 等系统音量 HUD 消失，避免遮挡后续 OCR
+        log(f"🔇 声音已关闭（音量- ×{MUTE_PRESS_COUNT}{'，播放中补按' if not first else '，启动即静音'}）")
     except Exception as e:
         # 部分按键失败：按实际成功次数回补，并清除状态，避免退出时反而把音量调高
         log(f"⚠️ 静音按键异常: {e}（不影响领奖流程），回补 {pressed} 档")
@@ -200,7 +213,8 @@ def mute_ad_audio():
                     time.sleep(KEY_PRESS_INTERVAL)
                 except Exception:
                     break
-        _clear_mute_state()
+        if first:
+            _clear_mute_state()
 
 
 def restore_ad_audio():
@@ -757,8 +771,8 @@ def wait_ad_countdown(timeout=30) -> bool:
             follow_hit = paddle_find_first(r"关注", rect_follow, "关注按钮(左上角)")
 
         if more_live_hit or follow_hit:
-            # 直播间广告正在播放，同样在此刻执行静音（幂等，只执行一次）
-            mute_ad_audio()
+            # 直播间广告正在播放，补按一次静音（启动时已静音；此处确保落到媒体音量）
+            mute_ad_audio(force=True)
             if more_live_hit:
                 log(f"  命中'更多直播' → 确认在直播间内，尝试点击关闭按钮...")
             else:
@@ -823,8 +837,8 @@ def wait_ad_countdown(timeout=30) -> bool:
         # ========== 3) 最低优先：倒计时文案 → 静音 + 仅打印日志 ==========
         cd_hit = paddle_find_first(r"秒后可领奖励", rect_countdown, "倒计时")
         if cd_hit:
-            # 广告视频正在播放，此时音量键作用于「媒体音量」，静音一次即可
-            mute_ad_audio()
+            # 广告视频正在播放，补按一次静音（此时音量键确定作用于媒体音量）
+            mute_ad_audio(force=True)
             text = cd_hit.get("text", "")
             sec = None
             for ch in text:
@@ -973,6 +987,8 @@ def main():
         if not launch_app():
             log("❌ 无法启动汽水音乐 App，脚本终止")
             return
+        # 2.5 第一步就把声音关掉（避免开屏/广告突然出声）
+        mute_ad_audio()
         # 3. 跳开屏广告
         skip_splash_ad(timeout=5)
         # 4. 核心循环（用户手动进广告后自动接管）
